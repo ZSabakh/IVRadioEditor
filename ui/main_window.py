@@ -1,5 +1,4 @@
 from PySide6.QtWidgets import QMainWindow, QStackedWidget, QMessageBox
-from pydub import AudioSegment
 
 from ui.pages.intro import IntroPage
 from ui.pages.radio_select import RadioSelectPage
@@ -9,15 +8,18 @@ from ui.pages.progress import ProgressPage
 from audio_utils import replace_special_audio, update_song_duration
 from utils import install_ffmpeg, check_ffmpeg
 from replacement_strategy import DirectReplacementStrategy, FusionFixReplacementStrategy
+from radio_archive import check_archive_layout, replace_archive_entry
 from pyrpfiv import RPFParser
 import os
 import shutil
-from PySide6.QtCore import QThread, Signal
+import tempfile
+from PySide6.QtCore import QLockFile, QThread, Signal
 
 
 class ReplaceSongWorker(QThread):
     progress = Signal(int)
-    finished = Signal()
+    completed = Signal()
+    cancelled = Signal()
     error = Signal(str)
 
     def __init__(self, gtaiv_path, selected_radio, selected_song, new_song_path, use_direct):
@@ -40,51 +42,68 @@ class ReplaceSongWorker(QThread):
                 strategy = FusionFixReplacementStrategy(self.gtaiv_path)
                 print("Using FusionFix Replacement Strategy")
 
-            # Prepare files (copy if needed for FusionFix)
-            strategy.prepare_rpf(self.selected_radio)
-            strategy.prepare_dat15()
-
             rpf_path = strategy.get_rpf_path(self.selected_radio)
             dat15_path = strategy.get_dat15_path()
-            
-            radio_name = self.selected_radio[:-4].upper()
-            full_song_path = f"{radio_name}/{self.selected_song}"
-            print(f"RPF Path: {rpf_path}")
-            print(f"Dat15 Path: {dat15_path}")
-            print(f"Full Song Path: {full_song_path}")
-
-            parser = RPFParser(rpf_path, os.path.join(self.gtaiv_path, "GTAIV.exe"))
-            output_folder = "temp_extracted"
-            os.makedirs(output_folder, exist_ok=True)
-            parser.extract_file(full_song_path, output_folder)
-
-            extracted_file = os.path.join(output_folder, self.selected_song)
-
-            self.progress.emit(25)
-            print("Progress 25%")
-
-            replace_special_audio(extracted_file, self.new_song_path)
-            self.progress.emit(50)
-            print("Progress 50%")
-
-            audio = AudioSegment.from_file(self.new_song_path)
-            new_song_length = int(audio.duration_seconds * 1000)
-            
-            # Pass the explicit dat15 path to update_song_duration
-            update_song_duration(self.gtaiv_path, radio_name, self.selected_song, new_song_length, dat15_path=dat15_path)
-            
-            self.progress.emit(75)
-            print("Progress 75%")
-
-            parser.add_file(extracted_file, full_song_path)
-
-            shutil.rmtree(output_folder)
-            self.progress.emit(100)
-            print("Progress 100%")
-            self.finished.emit()
+            os.makedirs(os.path.dirname(dat15_path), exist_ok=True)
+            lock = QLockFile(dat15_path + ".lock")
+            lock.setStaleLockTime(0)
+            if not lock.tryLock(0):
+                raise RuntimeError("Another replacement is already updating this game's radio files.")
+            try:
+                strategy.prepare_rpf(self.selected_radio)
+                strategy.prepare_dat15()
+                success = self.replace(rpf_path, dat15_path)
+            finally:
+                lock.unlock()
+            if success:
+                self.progress.emit(100)
+                self.completed.emit()
+            else:
+                self.cancelled.emit()
         except Exception as e:
             print(f"Worker encountered an error: {e}")
             self.error.emit(str(e))
+
+    def replace(self, rpf_path, dat15_path):
+        radio = self.selected_radio[:-4].upper()
+        target = f"{radio}/{self.selected_song}"
+        parser = RPFParser(rpf_path, os.path.join(self.gtaiv_path, "GTAIV.exe"))
+        check_archive_layout(parser)
+
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(rpf_path)) as work, \
+                tempfile.TemporaryDirectory(dir=os.path.dirname(dat15_path)) as config:
+            parser.extract_file(target, work)
+            extracted = os.path.join(work, self.selected_song)
+            self.progress.emit(25)
+            if self.isInterruptionRequested():
+                return False
+            duration = replace_special_audio(extracted, self.new_song_path, parser.known_filenames)
+            self.progress.emit(50)
+            if self.isInterruptionRequested():
+                return False
+
+            staged_rpf = os.path.join(work, self.selected_radio)
+            shutil.copy2(rpf_path, staged_rpf)
+            replace_archive_entry(staged_rpf, parser, target, extracted)
+            staged_dat = os.path.join(config, "sounds.dat15")
+            shutil.copy2(dat15_path, staged_dat)
+            update_song_duration(self.gtaiv_path, radio, self.selected_song, duration, dat15_path=staged_dat)
+            self.progress.emit(75)
+            if self.isInterruptionRequested():
+                return False
+
+            # Both conversions have succeeded. Keep the previous config for
+            # rollback if the game has locked the station archive.
+            backup = dat15_path + "_backup"
+            os.replace(staged_dat + "_backup", backup)
+            os.replace(staged_dat, dat15_path)
+            try:
+                os.replace(staged_rpf, rpf_path)
+            except OSError:
+                shutil.copy2(backup, staged_dat)
+                os.replace(staged_dat, dat15_path)
+                raise
+            return True
 
 
 class GTAIVEditor(QMainWindow):
@@ -134,9 +153,11 @@ class GTAIVEditor(QMainWindow):
         )
 
         self.worker.progress.connect(self.update_progress)
-        self.worker.finished.connect(self.on_replace_finished)
+        self.worker.completed.connect(self.on_replace_finished)
+        self.worker.cancelled.connect(self.on_replace_cancelled)
         self.worker.error.connect(self.on_replace_error)
 
+        self.progress_page.update_progress(0)
         self.worker.start()
         self.stack.setCurrentWidget(self.progress_page)
 
@@ -195,8 +216,9 @@ class GTAIVEditor(QMainWindow):
         self.stack.setCurrentWidget(self.replace_page)
 
     def cancel_replace(self):
-        QMessageBox.information(self, "Cancelled", "The replacement operation has been cancelled.")
         if self.worker is not None:
-            self.worker.terminate()
-            self.worker = None
+            self.worker.requestInterruption()
+
+    def on_replace_cancelled(self):
+        QMessageBox.information(self, "Cancelled", "The replacement operation has been cancelled.")
         self.stack.setCurrentWidget(self.intro_page)

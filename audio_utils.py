@@ -3,6 +3,8 @@ import subprocess
 import json
 import tempfile
 import shutil
+import wave
+from radio_stream import StreamMetadata
 from pydub import AudioSegment
 from utils import resource_path, check_ffmpeg
 
@@ -104,15 +106,11 @@ def update_song_duration(gtaiv_dir, radio, song, new_length, dat15_path=None):
              
         convert_json_to_dat15(json_path, dat15_file)
         
-        try:
+        if entry_name in data:
             check_data = get_sounds_dat15_data(None, dat15_file)
-            check_len = get_song_duration(check_data, radio, song)
-            if check_len != new_length:
-                print(f"Warning: Duration update verification failed! Expected {new_length}, got {check_len}")
-            else:
-                print("Duration update verified successfully.")
-        except Exception as e:
-            print(f"Verification failed with error: {e}")
+            if get_song_duration(check_data, radio, song) != new_length:
+                raise ValueError(f"Could not verify the new duration for {entry_name}.")
+
 
 def get_song_duration(data, radio, song):
     entry_name = f"{radio.upper()}_{song.upper()}"
@@ -120,168 +118,61 @@ def get_song_duration(data, radio, song):
         return data[entry_name].get("Metadata", {}).get("__field00", 0)
     return 0
 
-def process_audio(track_name, new_audio_file):
-    """Process audio to generate a game-compatible WAV file using FFmpeg directly."""
-    output_wav = f"{track_name}.wav"
+def process_audio(track_name, new_audio_file, sample_rate, channels, swap_stereo):
+    """Write PCM in the channel order and sample rate of the target stream."""
+    if not check_ffmpeg():
+        raise RuntimeError("FFmpeg is required for audio processing.")
 
-    try:
-        if not check_ffmpeg():
-            raise RuntimeError("FFmpeg is not installed. Audio processing cannot continue.")
+    audio = AudioSegment.from_file(new_audio_file)
+    gain_db = -8.0 - audio.dBFS if audio.rms else 0.0
+    duration_ms = int(audio.duration_seconds * 1000)
+    print(f"Audio RMS: {audio.dBFS:.2f} dBFS. Applying gain: {gain_db:.2f} dB")
+    del audio
 
-        print(f"Loading audio stats: {new_audio_file}")
-        audio = AudioSegment.from_file(new_audio_file)
-        
-        # Calculate gain to reach target RMS
-        # Target -8.0 dBFS RMS
-        target_rms = -8.0
-        current_rms = audio.dBFS
-        gain_db = target_rms - current_rms
-        
-        print(f"Audio RMS: {current_rms:.2f} dBFS. Applying gain: {gain_db:.2f} dB")
-
-        print(f"Generating WAV for {track_name}...")
-        
-        # Construct FFmpeg command
-        # 1. highpass=f=30: Clean up sub-bass
-        # 2. volume=XdB: Apply calculated RMS gain
-        # 3. apad=pad_dur=2: Add 2 seconds padding for cutoff safety
-        # 4. alimiter: Hard limit peaks to ~ -0.5dB (0.94 linear) to prevent clipping distortion
-        #    alimiter 'limit' parameter takes linear value [0.0625 - 1]
-        # 5. Format options for compatibility (pcm_s16le, no metadata)
-        
-        filter_chain = f"highpass=f=30,volume={gain_db:.2f}dB,apad=pad_dur=2,alimiter=limit=0.94:attack=5:release=50"
-        
-        cmd = [
-            'ffmpeg', '-y',
-            '-i', new_audio_file,
-            '-map_metadata', '-1',
-            '-ar', '32000',
-            '-ac', '2',
-            '-c:a', 'pcm_s16le',
-            '-af', filter_chain,
-            output_wav
-        ]
-        
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-        if not os.path.exists(output_wav):
-             raise RuntimeError(f"FFmpeg failed to generate {output_wav}")
-
-        print(f"WAV file generated: {output_wav}")
-        return output_wav
-    except subprocess.CalledProcessError as e:
-        error_msg = e.stderr.decode('utf-8', errors='ignore')
-        print(f"FFmpeg error: {error_msg}")
-        raise RuntimeError(f"FFmpeg conversion failed: {error_msg}")
-    except Exception as e:
-        if "Couldn't find ffmpeg" in str(e) or "ffprobe" in str(e):
-            raise RuntimeError("FFmpeg is required for audio processing. Please install FFmpeg to continue.") from e
-        raise
-    except Exception as e:
-        if "Couldn't find ffmpeg" in str(e) or "ffprobe" in str(e):
-            raise RuntimeError("FFmpeg is required for audio processing. Please install FFmpeg to continue.") from e
-        raise
-
-def modify_oaf_file(oaf_file, track_name, new_audio_duration):
-    """Modify the .oaf file to update DJ timestamps and ensure correct channel relationships."""
-    with open(oaf_file, "r") as f:
-        oaf_data = json.load(f)
-
-    outro_start = int(new_audio_duration - 7000) 
-    outro_end = int(new_audio_duration - 1000)
-
-    if "timestamps" not in oaf_data:
-        oaf_data["timestamps"] = []
-
-    if len(oaf_data["timestamps"]) < 4:
-        print(f"Reconstructing timestamps for {oaf_file}")
-        oaf_data["timestamps"] = [
-            {"name": "Region 1 Start", "time": 0},
-            {"name": "Region 1 End", "time": 0},
-            {"name": "Region 2 Start", "time": max(0, outro_start)},
-            {"name": "Region 2 End", "time": max(0, outro_end)}
-        ]
-    else:
-        oaf_data["timestamps"][2]["time"] = max(0, outro_start)
-        oaf_data["timestamps"][3]["time"] = max(0, outro_end)
-
-    for ts in oaf_data["timestamps"]:
-        ts["time"] = int(ts["time"])
-
-    base_track_name = os.path.basename(track_name)
-
-    # Fix channels relationships
-    oaf_data["channels"] = [
-        {
-            "name": f"{base_track_name}_LEFT",
-            "compression": "ADPCM",
-            "headroom": 136
-        },
-        {
-            "name": f"{base_track_name}_RIGHT",
-            "compression": "ADPCM",
-            "headroom": 136
-        }
+    filters = []
+    if channels == 2:
+        filters.append("aformat=channel_layouts=stereo")
+        if swap_stereo:
+            filters.append("pan=stereo|c0=c1|c1=c0")
+    filters.extend([
+        "highpass=f=30", f"volume={gain_db:.2f}dB", "apad=pad_dur=2",
+        "alimiter=limit=0.94:attack=5:release=50",
+    ])
+    cmd = [
+        "ffmpeg", "-y", "-i", new_audio_file, "-map", "0:a:0", "-map_metadata", "-1",
+        "-af", ",".join(filters), "-ar", str(sample_rate), "-ac", str(channels),
+        "-c:a", "pcm_s16le", f"{track_name}.wav",
     ]
-
-    updated_oaf_file = f"{track_name}.oaf"
-    with open(updated_oaf_file, "w") as f:
-        json.dump(oaf_data, f, indent=4)
-
-    print(f"Updated .oaf file: {updated_oaf_file}")
-    return updated_oaf_file
-
-def convert_back_to_special_audio(track_name):
-    """Convert .oaf and .wav files back into a single special audio file."""
-    iv_audio_conv_path = get_ivaudioconv_path()
-
-    oaf_file = f"{track_name}.oaf"
-    wav_file = f"{track_name}.wav"
-
-    print(f"Using IVAudioConv.exe from: {iv_audio_conv_path}")
-    print(f"Using .oaf file: {oaf_file}")
-    print(f"Using .wav file: {wav_file}")
-
-    if not os.path.exists(oaf_file):
-        raise FileNotFoundError(f"Error: {oaf_file} not found.")
-    if not os.path.exists(wav_file):
-        raise FileNotFoundError(f"Error: {wav_file} not found.")
-
-    print(f"Converting updated files back into special audio format for {track_name}...")
-    subprocess.run([iv_audio_conv_path, oaf_file, wav_file], check=True)
-    special_audio_file = track_name
-    print(f"Special audio file created: {special_audio_file}")
-    return special_audio_file
-
-def replace_special_audio(original_audio, new_audio_file):
-    """Main function to replace special audio file with custom audio."""
     try:
-        iv_audio_conv_path = get_ivaudioconv_path()
+        subprocess.run(cmd, check=True, capture_output=True)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(exc.stderr.decode(errors="replace")) from exc
+    return duration_ms
 
-        print(f"Extracting .oaf and .wav from {original_audio}...")
-        subprocess.run([iv_audio_conv_path, original_audio], check=True)
-        oaf_file = f"{original_audio}.oaf"
-        wav_file = f"{original_audio}.wav"
 
-        new_wav = process_audio(original_audio, new_audio_file)
+def replace_special_audio(original_audio, new_audio_file, channel_names):
+    """Encode the replacement and return its unpadded playback duration in ms."""
+    with open(original_audio, "rb") as stream:
+        metadata = StreamMetadata.read(stream)
 
-        if not check_ffmpeg():
-            raise RuntimeError("FFmpeg is required for audio processing. Please install FFmpeg to continue.")
+    converter = get_ivaudioconv_path()
+    work = os.path.dirname(os.path.abspath(original_audio))
+    track = os.path.basename(original_audio)
+    subprocess.run([converter, track], cwd=work, check=True)
+    wav_file = f"{original_audio}.wav"
+    with wave.open(wav_file, "rb") as wav:
+        sample_rate = wav.getframerate()
+        channels = wav.getnchannels()
+    if channels != len(metadata.channels):
+        raise ValueError("Extracted WAV and stream channel counts differ.")
 
-        wav_audio = AudioSegment.from_file(new_wav)
-        new_audio_duration = len(wav_audio)
-        print(f"Final WAV duration: {new_audio_duration} ms")
+    first_id = metadata.channels[0].name_hash
+    swap_stereo = channel_names.get(first_id, "").upper().endswith("_RIGHT")
+    duration = process_audio(original_audio, new_audio_file, sample_rate, channels, swap_stereo)
+    with wave.open(wav_file, "rb") as wav:
+        padded_duration = round(1000 * wav.getnframes() / wav.getframerate())
 
-        updated_oaf = modify_oaf_file(oaf_file, original_audio, new_audio_duration)
-
-        os.replace(new_wav, wav_file)
-        print(f"Replaced {wav_file} with updated audio.")
-
-        special_audio_file = convert_back_to_special_audio(original_audio)
-
-        print(f"Replacement complete! New file: {special_audio_file}")
-
-    except Exception as e:
-        if "Couldn't find ffmpeg" in str(e) or "ffprobe" in str(e):
-            raise RuntimeError("FFmpeg is required for audio processing. Please install FFmpeg to continue.") from e
-        raise
+    os.remove(original_audio)
+    subprocess.run([converter, f"{track}.oaf", f"{track}.wav"], cwd=work, check=True)
+    metadata.apply(original_audio, padded_duration)
+    return duration
