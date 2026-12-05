@@ -9,7 +9,7 @@ from utils import resource_path
 
 
 class RadioSelectPage(QWidget):
-    def __init__(self, gtaiv_path, on_next, on_back):
+    def __init__(self, gtaiv_path, on_next, on_back, changes):
         super().__init__()
         self.gtaiv_path = gtaiv_path
         self.on_next = on_next
@@ -58,6 +58,17 @@ class RadioSelectPage(QWidget):
         self.radio_button_group.buttonClicked.connect(self.radio_selected)
 
         self.load_radio_files()
+        changes.updated.connect(self.show_changes)
+        for radio in self.radio_files:
+            changes.refresh(radio)
+
+    def show_changes(self, radio, labels):
+        name = radio[:-4]
+        title = name.replace("radio_", "").upper()
+        if labels:
+            count = len(labels)
+            title += f"\n{count} modified"
+        self.radio_buttons[name].setText(title)
 
     def load_radio_files(self):
         sfx_path = os.path.abspath(os.path.join(self.gtaiv_path, "pc/audio/sfx"))
