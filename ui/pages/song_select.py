@@ -1,14 +1,12 @@
 import os
-import json
 
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QHBoxLayout, \
-    QMessageBox
-from PySide6.QtCore import Qt, Signal, QSize
+    QMessageBox, QStyle
+from PySide6.QtCore import Qt, QObject, Signal, QSize, QThreadPool
 from ui.styles import BUTTON_STYLE, SONG_LIST_STYLE
-from pyrpfiv import RPFParser
-import qtawesome as qta
+from radio_archive import RadioParser, song_entries
 from ui.preview_player import PreviewPlayer
-from audio_utils import get_sounds_dat15_data, get_song_duration
+from audio_utils import browse_durations
 
 class SongItemWidget(QWidget):
     preview_clicked = Signal(str)
@@ -25,11 +23,13 @@ class SongItemWidget(QWidget):
         self.label = QLabel(song_name)
         self.label.setStyleSheet("color: white; font-size: 14px; font-weight: bold;")
         
+        self.status_label = QLabel()
+        self.status_label.setStyleSheet("color: #FFC107;")
         self.dur_label = QLabel(duration_text)
         self.dur_label.setStyleSheet("color: #B0BEC5; font-size: 12px;")
         
         self.play_btn = QPushButton()
-        self.play_btn.setIcon(qta.icon('mdi.play', color='white'))
+        self.play_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
         self.play_btn.setFixedSize(30, 30)
         self.play_btn.setStyleSheet("background-color: transparent; border: none;")
         self.play_btn.clicked.connect(self.on_click)
@@ -40,6 +40,7 @@ class SongItemWidget(QWidget):
         
         layout.addWidget(self.label)
         layout.addStretch()
+        layout.addWidget(self.status_label)
         layout.addWidget(self.dur_label)
         layout.addSpacing(15)
         layout.addWidget(self.loading_label)
@@ -56,13 +57,13 @@ class SongItemWidget(QWidget):
         self.loading_label.hide()
         self.play_btn.show()
         if playing:
-            self.play_btn.setIcon(qta.icon('mdi.pause', color='#FFC107'))
+            self.play_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPause))
         else:
-            self.play_btn.setIcon(qta.icon('mdi.play', color='white'))
+            self.play_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
 
     def set_paused(self, paused):
         if paused:
-            self.play_btn.setIcon(qta.icon('mdi.play', color='#FFC107'))
+            self.play_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
             
     def set_loading(self, loading):
         if loading:
@@ -73,22 +74,27 @@ class SongItemWidget(QWidget):
             self.play_btn.show()
 
 
+class DurationResult(QObject):
+    loaded = Signal(dict)
+
+
 class SongSelectPage(QWidget):
-    def __init__(self, gtaiv_path, selected_radio, on_next, on_back):
+
+    def __init__(self, gtaiv_path, selected_radio, on_next, on_back, paths, changes):
         super().__init__()
         self.gtaiv_path = gtaiv_path
         self.selected_radio = selected_radio
         self.on_next = on_next
         self.on_back = on_back
         
-        self.player = PreviewPlayer()
+        self.player = PreviewPlayer(self)
         self.player.playback_started.connect(self.on_playback_started)
         self.player.playback_paused.connect(self.on_playback_paused)
         self.player.playback_stopped.connect(self.on_playback_stopped)
         self.player.extraction_started.connect(self.on_extraction_started)
         self.player.error_occurred.connect(self.on_preview_error)
         
-        self.dat15_data = {}
+        self.durations = {}
         self.song_widgets = {}
         self.current_preview_song = None
         self.parser = None
@@ -119,57 +125,45 @@ class SongSelectPage(QWidget):
 
         self.layout.addLayout(buttons_layout)
 
-        self.load_songs()
+        archive, config = paths
+        self.load_songs(archive)
+        self.show_changes(selected_radio, changes.labels.get(selected_radio, {}))
+        changes.updated.connect(self.show_changes)
+        result = DurationResult()
+        result.loaded.connect(self.show_durations)
+        QThreadPool.globalInstance().start(lambda: result.loaded.emit(browse_durations(config)))
 
-    def load_songs(self):
-        # Load sounds.dat15 data
-        # Check update folder first
-        dat15_update = os.path.join(self.gtaiv_path, "update", "pc", "audio", "config", "sounds.dat15")
-        if os.path.exists(dat15_update):
-            self.dat15_data = get_sounds_dat15_data(self.gtaiv_path, dat15_update)
-        else:
-            self.dat15_data = get_sounds_dat15_data(self.gtaiv_path)
+    def hideEvent(self, event):
+        self.player.stop_playback()
+        super().hideEvent(event)
 
-        # Check update folder for RPF
-        rpf_rel_path = f"pc/audio/sfx/{self.selected_radio}"
-        update_rpf_path = os.path.join(self.gtaiv_path, "update", rpf_rel_path)
-        orig_rpf_path = os.path.join(self.gtaiv_path, rpf_rel_path)
-        
-        if os.path.exists(update_rpf_path):
-            rpf_path = os.path.abspath(update_rpf_path)
-        else:
-            rpf_path = os.path.abspath(orig_rpf_path)
+    def show_changes(self, radio, labels):
+        if radio == self.selected_radio:
+            for song, widget in self.song_widgets.items():
+                widget.status_label.setText(labels.get(song, ""))
 
-        self.parser = RPFParser(rpf_path, os.path.abspath(os.path.join(self.gtaiv_path, "GTAIV.exe")))
-        self.parser.save_json("radio_temp.json")
+    def show_durations(self, durations):
+        self.durations = durations
+        for song, widget in self.song_widgets.items():
+            widget.dur_label.setText(self.format_duration(self.duration(song)))
 
-        with open("radio_temp.json", "r") as f:
-            data = json.load(f)
+    def duration(self, song):
+        return self.durations.get(f"{self.selected_radio[:-4].upper()}_{song.upper()}", 0)
 
-        songs = []
-        for directory in data.get("directories", []):
-            if directory["name"].upper() == self.selected_radio[:-4].upper():
-                for file in directory["files"]:
-                    if not file["name"].startswith("ID_") and not file["name"].startswith("SOLO_"):
-                        songs.append(file["name"])
-
-        os.remove("radio_temp.json")
-
+    def load_songs(self, archive):
+        self.parser = RadioParser(archive, os.path.join(self.gtaiv_path, "GTAIV.exe"))
+        songs = sorted(song_entries(self.parser))
         if not songs:
             QMessageBox.warning(self, "No Songs Found", "No songs found in the selected radio.",
                                 QMessageBox.StandardButton.Ok,
                                 QMessageBox.StandardButton.NoButton)
             return
 
-        radio_name = self.selected_radio[:-4].upper()
         for song in songs:
             item = QListWidgetItem(self.song_list)
             item.setSizeHint(QSize(0, 50)) 
             
-            duration_ms = get_song_duration(self.dat15_data, radio_name, song)
-            duration_text = self.format_duration(duration_ms)
-            
-            widget = SongItemWidget(song, duration_text, item, self.song_list)
+            widget = SongItemWidget(song, "--:--", item, self.song_list)
             widget.preview_clicked.connect(self.play_preview)
             
             self.song_list.setItemWidget(item, widget)
@@ -185,11 +179,10 @@ class SongSelectPage(QWidget):
         return f"{minutes}:{seconds:02}"
 
     def play_preview(self, song_name):
-        radio_name = self.selected_radio[:-4].upper()
-        duration = get_song_duration(self.dat15_data, radio_name, song_name)
+        duration = self.duration(song_name)
         
         self.current_preview_song = song_name
-        self.player.preview_song(self.gtaiv_path, self.selected_radio, song_name, duration, self.parser)
+        self.player.preview_song(self.selected_radio, song_name, duration, self.parser)
 
     def on_playback_started(self, song_name):
         if song_name in self.song_widgets:

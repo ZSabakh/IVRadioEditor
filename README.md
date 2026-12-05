@@ -26,6 +26,7 @@ A desktop application that allows you to customize the radio experience in Grand
 - **Radio Station Support**: Aims to be compatible with all GTA IV radio stations
 - **Audio Processing**: Automatically handles audio format conversion
 - **Metadata Updates**: Updates song length and metadata in game files
+- **Replacement Indicators**: Shows replaced songs and station counts.
 
 ## Dependencies
 
@@ -37,26 +38,30 @@ A desktop application that allows you to customize the radio experience in Grand
 ## Project Structure
 
 ```
-├── app.py                  # Main application entry point
-├── ui/                     # User interface components
-│   ├── main_window.py     # Main application window
-│   ├── pages/             # Individual page implementations
-│   │   ├── intro.py       # Game directory selection
-│   │   ├── radio_select.py# Radio station selection
-│   │   ├── song_select.py # Song selection
-│   │   ├── replace.py     # New song selection
-│   │   └── progress.py    # Progress tracking
-│   ├── signals.py         # Qt signals
-│   ├── styles.py          # UI styling
-│   └── widgets.py         # Custom widgets
-├── replace_audio/         # Audio replacement functionality
-│   ├── replace_audio.py   # Audio conversion logic
-│   └── *.dll             # Required audio processing libraries
-├── update_length/         # Song length updating
-│   └── update_song_length.py  # Length modification logic
-└── assets/               # Application assets
-    ├── fonts/           # Custom fonts
-    └── radio/           # Radio station images
+├── app.py                   # Main application entry point
+├── audio_utils.py           # Audio conversion and song duration updates
+├── radio_archive.py         # RPF archive parsing and track replacement
+├── radio_stream.py          # Channel routing and DJ timestamps
+├── replacement_strategy.py  # FusionFix and Direct Replacement file paths
+├── station_changes.py       # Replacement history and modification detection
+├── utils.py                 # Resource paths and FFmpeg setup
+├── ui/                      # User interface components
+│   ├── main_window.py       # Main window and replacement workflow
+│   ├── pages/               # Individual screens
+│   │   ├── intro.py         # Game directory and replacement method
+│   │   ├── radio_select.py  # Radio station selection
+│   │   ├── song_select.py   # Song selection
+│   │   ├── replace.py       # Replacement audio selection
+│   │   └── progress.py      # Replacement progress
+│   ├── preview_player.py    # Song preview extraction and playback
+│   ├── signals.py           # Qt signals
+│   ├── styles.py            # UI styling
+│   └── widgets.py           # Custom widgets
+├── tools/                   # Bundled audio utilities and libraries
+├── tests/                   # Regression tests
+└── assets/                  # Application assets
+    ├── fonts/               # Custom fonts
+    └── radio/               # Radio station images
 ```
 
 ## How It Works
