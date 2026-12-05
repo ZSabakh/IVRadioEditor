@@ -1,4 +1,5 @@
 import os
+from functools import lru_cache
 import subprocess
 import json
 import tempfile
@@ -70,6 +71,24 @@ def get_sounds_dat15_data(gtaiv_dir, dat15_path=None):
         except Exception as e:
             print(f"Error parsing dat15: {e}")
             return {}
+
+def browse_durations(path):
+    try:
+        stat = os.stat(path)
+        return _read_durations(path, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    except (OSError, ValueError) as exc:
+        print(f"Could not load radio durations: {exc}")
+        return {}
+
+
+@lru_cache(maxsize=2)
+def _read_durations(path, modified, size, inode):
+    data = get_sounds_dat15_data(None, path)
+    if not data:
+        raise ValueError(f"No metadata in {path}")
+    return {name: item["Metadata"]["__field00"] for name, item in data.items()
+            if name.startswith("RADIO_") and isinstance(item, dict) and "__field00" in item.get("Metadata", {})}
+
 
 def update_song_duration(gtaiv_dir, radio, song, new_length, dat15_path=None):
     """Updates song duration in sounds.dat15."""

@@ -6,6 +6,13 @@ class ReplacementStrategy(abc.ABC):
     def __init__(self, gtaiv_path):
         self.gtaiv_path = gtaiv_path
 
+    def browse_paths(self, radio):
+        base = DirectReplacementStrategy(self.gtaiv_path)
+        archive = self.get_rpf_path(radio)
+        config = self.get_dat15_path()
+        return (archive if os.path.isfile(archive) else base.get_rpf_path(radio),
+                config if os.path.isfile(config) else base.get_dat15_path())
+
     @abc.abstractmethod
     def get_rpf_path(self, radio_file_name):
         pass

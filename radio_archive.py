@@ -1,12 +1,39 @@
 """Replace a radio entry in a staged RPF3 archive."""
 
 import os
+from functools import lru_cache
+from importlib.resources import files
 import shutil
 import struct
 
+from pyrpfiv import RPFParser
 from Crypto.Cipher import AES
 from pyrpfiv.constants import ENTRY_SIZE, TOC_START_OFFSET
 from pyrpfiv.crypto import decrypt_toc
+
+
+@lru_cache(maxsize=1)
+def _channel_names():
+    names = {}
+    with files("pyrpfiv").joinpath("hashes.ini").open(encoding="utf-8") as source:
+        for line in source:
+            key, separator, name = line.strip().partition("=")
+            if separator:
+                try:
+                    names[int(key)] = name
+                except ValueError:
+                    continue
+    return names
+
+
+class RadioParser(RPFParser):
+    def init_known_filenames(self):
+        self.known_filenames = _channel_names()
+
+
+def song_entries(parser):
+    return {entry["path"].rsplit("/", 1)[-1]: entry for entry in parser.paths
+            if not entry["path"].rsplit("/", 1)[-1].startswith(("ID_", "SOLO_"))}
 
 
 def check_archive_layout(parser):

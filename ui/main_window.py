@@ -8,8 +8,9 @@ from ui.pages.progress import ProgressPage
 from audio_utils import replace_special_audio, update_song_duration
 from utils import install_ffmpeg, check_ffmpeg
 from replacement_strategy import DirectReplacementStrategy, FusionFixReplacementStrategy
-from radio_archive import check_archive_layout, replace_archive_entry
-from pyrpfiv import RPFParser
+from radio_archive import RadioParser, check_archive_layout, replace_archive_entry
+from station_changes import StationChanges, record_replacement
+import hashlib
 import os
 import shutil
 import tempfile
@@ -67,7 +68,7 @@ class ReplaceSongWorker(QThread):
     def replace(self, rpf_path, dat15_path):
         radio = self.selected_radio[:-4].upper()
         target = f"{radio}/{self.selected_song}"
-        parser = RPFParser(rpf_path, os.path.join(self.gtaiv_path, "GTAIV.exe"))
+        parser = RadioParser(rpf_path, os.path.join(self.gtaiv_path, "GTAIV.exe"))
         check_archive_layout(parser)
 
         with tempfile.TemporaryDirectory(dir=os.path.dirname(rpf_path)) as work, \
@@ -94,6 +95,8 @@ class ReplaceSongWorker(QThread):
 
             # Both conversions have succeeded. Keep the previous config for
             # rollback if the game has locked the station archive.
+            with open(extracted, "rb") as audio:
+                digest = hashlib.sha256(audio.read()).hexdigest()
             backup = dat15_path + "_backup"
             os.replace(staged_dat + "_backup", backup)
             os.replace(staged_dat, dat15_path)
@@ -103,6 +106,7 @@ class ReplaceSongWorker(QThread):
                 shutil.copy2(backup, staged_dat)
                 os.replace(staged_dat, dat15_path)
                 raise
+            record_replacement(rpf_path, self.selected_song, self.new_song_path, digest)
             return True
 
 
@@ -164,7 +168,13 @@ class GTAIVEditor(QMainWindow):
     def goto_radio_select(self, gtaiv_path, use_direct=False):
         self.gtaiv_path = gtaiv_path
         self.use_direct = use_direct
+        strategy = DirectReplacementStrategy if use_direct else FusionFixReplacementStrategy
+        self.strategy = strategy(gtaiv_path)
+        self.changes = StationChanges(self.strategy, use_direct)
+        if self.radio_select_page is not None:
+            self.radio_select_page.deleteLater()
         self.radio_select_page = RadioSelectPage(
+            changes=self.changes,
             gtaiv_path=self.gtaiv_path,
             on_next=self.goto_song_select,
             on_back=self.goto_intro
@@ -177,7 +187,12 @@ class GTAIVEditor(QMainWindow):
 
     def goto_song_select(self, selected_radio):
         self.selected_radio = selected_radio
+        self.changes.refresh(selected_radio)
+        if self.song_select_page is not None:
+            self.song_select_page.deleteLater()
         self.song_select_page = SongSelectPage(
+            paths=self.strategy.browse_paths(selected_radio),
+            changes=self.changes,
             gtaiv_path=self.gtaiv_path,
             selected_radio=self.selected_radio,
             on_next=self.goto_replace,
@@ -187,10 +202,13 @@ class GTAIVEditor(QMainWindow):
         self.stack.setCurrentWidget(self.song_select_page)
 
     def goto_radio_select_back(self):
+        self.changes.refresh(self.selected_radio)
         self.stack.setCurrentWidget(self.radio_select_page)
 
     def goto_replace(self, selected_song):
         self.selected_song = selected_song
+        if self.replace_page is not None:
+            self.replace_page.deleteLater()
         self.replace_page = ReplacePage(
             selected_song=self.selected_song,
             on_replace=self.start_replace,
@@ -207,8 +225,8 @@ class GTAIVEditor(QMainWindow):
 
     def on_replace_finished(self):
         self.progress_page.update_progress(100)
+        self.goto_radio_select_back()
         QMessageBox.information(self, "Success", "The song was successfully replaced!")
-        self.stack.setCurrentWidget(self.intro_page)
 
     def on_replace_error(self, message):
         QMessageBox.critical(self, "Error", f"An error occurred: {message}", QMessageBox.StandardButton.Ok,
